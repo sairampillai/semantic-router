@@ -2,11 +2,13 @@ package extproc
 
 import (
 	"encoding/json"
+	"net/url"
 	"strings"
 	"time"
 
 	core "github.com/envoyproxy/go-control-plane/envoy/config/core/v3"
 	ext_proc "github.com/envoyproxy/go-control-plane/envoy/service/ext_proc/v3"
+	typev3 "github.com/envoyproxy/go-control-plane/envoy/type/v3"
 	"github.com/openai/openai-go"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
@@ -201,6 +203,15 @@ func (r *OpenAIRouter) handleRequestHeaders(v *ext_proc.ProcessingRequest_Reques
 		if strings.Contains(strings.ToLower(accept), "text/event-stream") {
 			ctx.ExpectStreamingResponse = true
 		}
+	}
+
+	// Check if this is a GET request to /v1/models
+	method := ctx.Headers[":method"]
+	path := ctx.Headers[":path"]
+
+	if method == "GET" && strings.HasPrefix(path, "/v1/models") {
+		observability.Infof("Handling /v1/models request with path: %s", path)
+		return r.handleModelsRequest(path)
 	}
 
 	// Prepare base response
@@ -800,4 +811,183 @@ func (r *OpenAIRouter) updateRequestWithTools(openAIRequest *openai.ChatCompleti
 	}
 
 	return nil
+}
+
+// OpenAIModel represents a single model in the OpenAI /v1/models response
+type OpenAIModel struct {
+	ID      string `json:"id"`
+	Object  string `json:"object"`
+	Created int64  `json:"created"`
+	OwnedBy string `json:"owned_by"`
+}
+
+// OpenAIModelList is the container for the models list response
+type OpenAIModelList struct {
+	Object string        `json:"object"`
+	Data   []OpenAIModel `json:"data"`
+}
+
+// handleModelsRequest handles GET /v1/models requests and returns a direct response
+func (r *OpenAIRouter) handleModelsRequest(path string) (*ext_proc.ProcessingResponse, error) {
+	now := time.Now().Unix()
+
+	// Parse query parameters from the path
+	parsedURL, err := url.Parse(path)
+	if err != nil {
+		observability.Errorf("Failed to parse URL path: %s, error: %v", path, err)
+		// Return error response
+		return r.createErrorResponse(400, "Invalid URL path"), nil
+	}
+
+	modelParam := parsedURL.Query().Get("model")
+
+	// If user specifically requested "auto" model, return only that
+	if modelParam == "auto" {
+		models := []OpenAIModel{
+			{
+				ID:      "auto",
+				Object:  "model",
+				Created: now,
+				OwnedBy: "semantic-router",
+			},
+		}
+
+		resp := OpenAIModelList{
+			Object: "list",
+			Data:   models,
+		}
+
+		return r.createJSONResponse(200, resp), nil
+	}
+
+	// Start with the special "auto" model always available from the router
+	models := []OpenAIModel{
+		{
+			ID:      "auto",
+			Object:  "model",
+			Created: now,
+			OwnedBy: "semantic-router",
+		},
+	}
+
+	// Append underlying models from config (if available)
+	if r.Config != nil {
+		for _, m := range r.Config.GetAllModels() {
+			// Skip if already added as "auto" (or avoid duplicates in general)
+			if m == "auto" {
+				continue
+			}
+			models = append(models, OpenAIModel{
+				ID:      m,
+				Object:  "model",
+				Created: now,
+				OwnedBy: "upstream-endpoint",
+			})
+		}
+	}
+
+	resp := OpenAIModelList{
+		Object: "list",
+		Data:   models,
+	}
+
+	return r.createJSONResponse(200, resp), nil
+}
+
+// createJSONResponse creates a direct response with JSON content
+func (r *OpenAIRouter) createJSONResponse(statusCode int, data interface{}) *ext_proc.ProcessingResponse {
+	jsonData, err := json.Marshal(data)
+	if err != nil {
+		observability.Errorf("Failed to marshal JSON response: %v", err)
+		return r.createErrorResponse(500, "Internal server error")
+	}
+
+	// Convert status code to the appropriate enum value
+	var statusCodeEnum typev3.StatusCode
+	switch statusCode {
+	case 200:
+		statusCodeEnum = typev3.StatusCode_OK
+	case 400:
+		statusCodeEnum = typev3.StatusCode_BadRequest
+	case 404:
+		statusCodeEnum = typev3.StatusCode_NotFound
+	case 500:
+		statusCodeEnum = typev3.StatusCode_InternalServerError
+	default:
+		statusCodeEnum = typev3.StatusCode_OK
+	}
+
+	return &ext_proc.ProcessingResponse{
+		Response: &ext_proc.ProcessingResponse_ImmediateResponse{
+			ImmediateResponse: &ext_proc.ImmediateResponse{
+				Status: &typev3.HttpStatus{
+					Code: statusCodeEnum,
+				},
+				Headers: &ext_proc.HeaderMutation{
+					SetHeaders: []*core.HeaderValueOption{
+						{
+							Header: &core.HeaderValue{
+								Key:      "content-type",
+								RawValue: []byte("application/json"),
+							},
+						},
+					},
+				},
+				Body: jsonData,
+			},
+		},
+	}
+}
+
+// createErrorResponse creates a direct error response
+func (r *OpenAIRouter) createErrorResponse(statusCode int, message string) *ext_proc.ProcessingResponse {
+	errorResp := map[string]interface{}{
+		"error": map[string]interface{}{
+			"message": message,
+			"type":    "invalid_request_error",
+			"code":    statusCode,
+		},
+	}
+
+	jsonData, err := json.Marshal(errorResp)
+	if err != nil {
+		observability.Errorf("Failed to marshal error response: %v", err)
+		jsonData = []byte(`{"error":{"message":"Internal server error","type":"internal_error","code":500}}`)
+	}
+
+	// Convert status code to the appropriate enum value
+	var statusCodeEnum typev3.StatusCode
+	switch statusCode {
+	case 200:
+		statusCodeEnum = typev3.StatusCode_OK
+	case 400:
+		statusCodeEnum = typev3.StatusCode_BadRequest
+	case 404:
+		statusCodeEnum = typev3.StatusCode_NotFound
+	case 500:
+		statusCodeEnum = typev3.StatusCode_InternalServerError
+	default:
+		statusCodeEnum = typev3.StatusCode_InternalServerError
+	}
+
+	return &ext_proc.ProcessingResponse{
+		Response: &ext_proc.ProcessingResponse_ImmediateResponse{
+			ImmediateResponse: &ext_proc.ImmediateResponse{
+				Status: &typev3.HttpStatus{
+					Code: statusCodeEnum,
+				},
+				Headers: &ext_proc.HeaderMutation{
+					SetHeaders: []*core.HeaderValueOption{
+						{
+							Header: &core.HeaderValue{
+								Key:      "content-type",
+								RawValue: []byte("application/json"),
+							},
+						},
+					},
+				},
+				Body: jsonData,
+			},
+		},
+	}
 }
